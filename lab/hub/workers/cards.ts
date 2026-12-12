@@ -1,9 +1,10 @@
 /**
  * Card images for group posts. A Worker cannot render a PNG in 10 ms of CPU, so the hub queues each post with a delay,
  * the `cards.yml` workflow renders its card and hands it back here, and the delayed task sends plain text if none came.
+ * A card that comes after the text (a late or held workflow) replaces it.
  */
 import { json, type Env } from '@workers-lab/engine';
-import { redactStudentNumbers, stripMentions, type PullRequestPayload, type ShowcaseMedia } from './showcase';
+import { cut, fitHtml, redactStudentNumbers, stripMentions, type PullRequestPayload, type ShowcaseMedia } from './showcase';
 
 export interface GroupPost {
   chatId: number;
@@ -43,21 +44,15 @@ const MAX_PNG = 1024 * 1024;
 // ---- card values: everything here is untrusted text from outside ----
 
 const clean = (value: string) =>
-  stripMentions(redactStudentNumbers(value)).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  stripMentions(redactStudentNumbers(value)).replace(/`|\*\*/g, '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-/** Cuts to `max` characters, ending with `…` when something was cut. */
-export function cut(value: string, max: number): string {
-  const chars = Array.from(value);
-  return chars.length <= max ? value : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
-}
-
-/** Two card lines of 38 characters, broken at a space when there is one. */
-export function titleLines(title: string): CardProps {
+/** Two card lines of `width` characters, broken at a space when there is one; the second ends with `…` if cut. */
+export function titleLines(title: string, width = 50): CardProps {
   const chars = Array.from(clean(title) || '(untitled)');
-  if (chars.length <= 38) return { title_line1: chars.join('') };
-  const space = chars.slice(0, 39).lastIndexOf(' ');
-  const at = space > 0 ? space : 38;
-  return { title_line1: chars.slice(0, at).join(''), title_line2: cut(chars.slice(at).join('').trim(), 38) };
+  if (chars.length <= width) return { title_line1: chars.join('') };
+  const space = chars.slice(0, width + 1).lastIndexOf(' ');
+  const at = space > 0 ? space : width;
+  return { title_line1: chars.slice(0, at).join(''), title_line2: cut(chars.slice(at).join('').trim(), width) };
 }
 
 export function cardDate(date: Date): string {
@@ -79,7 +74,7 @@ export function prCard(pr: PullRequestPayload, action: string, now: Date): { tem
     : 'UPDATED';
   const count = (n?: number) => (typeof n === 'number' && n >= 0 && n < 1_000_000 ? String(n) : undefined);
   const branch = (ref?: string) => (ref ? cut(clean(ref), 40) : undefined);
-  const bot = pr.head?.ref?.match(/^(?:bot|feat|fix|submission)\/([a-z0-9][a-z0-9-]{1,39})$/i)?.[1];
+  const bot = pr.head?.ref?.match(/^(?:bot|submission)\/([a-z0-9][a-z0-9-]{1,39})$/i)?.[1];
   const labels = (pr.labels ?? []).slice(0, 3).map((l) => cut(clean(l.name ?? ''), 20)).filter(Boolean).join(' · ');
   return {
     template: pr.merged ? 'showcase' : reservation ? 'reservation' : 'pr',
@@ -109,7 +104,7 @@ export function alertProps(item: { id: string; title?: string; publishedAt?: str
   return compact({
     cve_id: cut(item.id.replace(/[^A-Za-z0-9-]/g, ''), 20),
     source: 'CISA KEV',
-    ...titleLines(item.title ?? item.id),
+    ...titleLines(item.title ?? item.id, 38), // the alert template's title is larger
     published: cardDate(Number.isNaN(published.getTime()) ? now : published),
   });
 }
@@ -144,6 +139,17 @@ export async function claimCard(db: D1Database, key: string): Promise<boolean> {
 
 export async function releaseCard(db: D1Database, key: string): Promise<void> {
   await db.prepare('UPDATE hub_cards SET claimed = 0 WHERE key = ?').bind(key).run();
+}
+
+/** Records the messages a post went out as without its card. */
+export async function recordText(db: D1Database, key: string, ids: number[]): Promise<void> {
+  if (ids.length) await db.prepare('UPDATE hub_cards SET text_ids = ? WHERE key = ?').bind(JSON.stringify(ids), key).run();
+}
+
+/** Takes over a post that went out as text: true for one caller only. */
+async function claimText(db: D1Database, key: string): Promise<boolean> {
+  const result = await db.prepare('UPDATE hub_cards SET text_ids = NULL WHERE key = ? AND text_ids IS NOT NULL').bind(key).run();
+  return result.meta.changes === 1;
 }
 
 // ---- who may hand in a card ----
@@ -191,12 +197,15 @@ export async function isCardWorkflow(header: string | null, repo: string): Promi
 const allowed = (req: Request, env: CardEnv) =>
   isCardWorkflow(req.headers.get('authorization'), env.GITHUB_REPO ?? 'keyvanarasteh/workers-lab');
 
-/** The posts still waiting for a card. */
+/** A bot may delete its message for 48 hours, so only younger text posts are replaced. */
+const REPLACEABLE = 36 * 3600;
+
+/** The posts without a card: still waiting, or already out as text. */
 export async function listCards(req: Request, env: CardEnv): Promise<Response> {
   if (!(await allowed(req, env))) return json({ error: 'Unauthorized' }, { status: 401 });
   const { results } = await env.DB.prepare(
-    'SELECT key, template, props FROM hub_cards WHERE claimed = 0 ORDER BY created_at LIMIT 10',
-  ).all<{ key: string; template: string; props: string }>();
+    'SELECT key, template, props FROM hub_cards WHERE (claimed = 0 OR text_ids IS NOT NULL) AND created_at > ? ORDER BY created_at LIMIT 10',
+  ).bind(Math.floor(Date.now() / 1000) - REPLACEABLE).all<{ key: string; template: string; props: string }>();
   return json({ cards: results.map((r) => ({ key: r.key, template: r.template, props: JSON.parse(r.props) as CardProps })) });
 }
 
@@ -211,7 +220,7 @@ async function upload(env: CardEnv, method: string, form: FormData): Promise<voi
 }
 
 async function sendWithCard(env: CardEnv, post: GroupPost, png: ArrayBuffer): Promise<void> {
-  const caption = post.caption ?? post.text;
+  const caption = fitHtml(post.caption ?? post.text, 1024);
   const form = () => {
     const f = new FormData();
     f.append('chat_id', String(post.chatId));
@@ -247,14 +256,29 @@ export async function receiveCard(req: Request, env: CardEnv): Promise<Response>
   const png = await req.arrayBuffer();
   const magic = new Uint8Array(png.slice(0, 4)).join(',');
   if (png.byteLength > MAX_PNG || magic !== '137,80,78,71') return json({ error: 'Expected a PNG' }, { status: 400 });
-  const row = await env.DB.prepare('SELECT post FROM hub_cards WHERE key = ?').bind(key).first<{ post: string }>();
-  if (!row || !(await claimCard(env.DB, key))) return json({ ok: true, sent: false });
+  const row = await env.DB.prepare('SELECT post, text_ids FROM hub_cards WHERE key = ?')
+    .bind(key)
+    .first<{ post: string; text_ids: string | null }>();
+  if (!row) return json({ ok: true, sent: false });
+  const replaced = row.text_ids ? (JSON.parse(row.text_ids) as number[]) : null;
+  const mine = replaced ? await claimText(env.DB, key) : await claimCard(env.DB, key);
+  if (!mine) return json({ ok: true, sent: false });
+  const post = JSON.parse(row.post) as GroupPost;
   try {
-    await sendWithCard(env, JSON.parse(row.post) as GroupPost, png);
+    // the text already notified the group, so its replacement is silent
+    await sendWithCard(env, replaced ? { ...post, silent: true } : post, png);
   } catch (error) {
-    await releaseCard(env.DB, key); // the delayed text post still goes out
+    // the delayed text post still goes out, or the one that is out stays
+    if (replaced) await recordText(env.DB, key, replaced);
+    else await releaseCard(env.DB, key);
     console.error('card not sent', error instanceof Error ? error.message : 'unknown');
     return json({ error: 'Not sent' }, { status: 502 });
+  }
+  for (const id of replaced ?? []) {
+    const form = new FormData();
+    form.append('chat_id', String(post.chatId));
+    form.append('message_id', String(id));
+    await upload(env, 'deleteMessage', form).catch((error: Error) => console.warn('text post not deleted', error.message));
   }
   return json({ ok: true, sent: true });
 }
